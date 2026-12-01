@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GLM-5.3-Flash KV Cache 布局串讲</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf2f8;color:#163049;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1080px;margin:auto;padding:32px 20px}h1,h2,h3,p{margin:0 0 12px}h1{font-size:clamp(28px,5vw,42px);line-height:1.2}a{color:#165b9d}nav{display:flex;gap:20px;flex-wrap:wrap;margin:16px 0}section{background:white;border:1px solid #d1deeb;border-radius:14px;padding:24px;margin:20px 0}.compare,.row{display:grid;gap:12px}.compare{grid-template-columns:1fr 1fr;margin:16px 0}.row{grid-template-columns:repeat(3,1fr);margin:10px 0}.card,.tile,.demo{background:#edf4fb;border-radius:8px;padding:14px}.before{border-left:4px solid #b24d3a}.after{border-left:4px solid #167656}.tile{text-align:center;background:#dceaff}.mint{background:#d9f2e7}.gold{background:#fff0ce}.grey{background:#eef0f3}small{color:#465f76}input{width:6rem;font:inherit;margin:0 12px 4px 4px}output{display:block;margin:8px 0;font-family:Consolas,monospace}code{overflow-wrap:anywhere}@media(max-width:650px){.compare,.row{grid-template-columns:1fr}section{padding:16px}}@media print{section{break-inside:avoid}}
+</style>
+<main>
+<h1>GLM-5.3-Flash 的 KV Cache 布局</h1>
+<p>PR #1833 适配 vLLM 已分配的布局。下面的修改前后对比的是 UCM 如何注册和读写缓存。</p>
+<nav aria-label="目录"><a href="#cuda">CUDA BLHNC</a><a href="#ascend">Ascend A5 BLNHC</a><a href="#common">共同路径</a></nav>
+<section id="axes">
+<h2>BLNHC 的五个字母</h2>
+<ul>
+<li><strong>B · Block</strong> — 缓存块编号。</li>
+<li><strong>L · Layer</strong> — 模型层。</li>
+<li><strong>N · Token positions</strong> — 一个 block 内的位置数，具体由缓存 spec 决定。</li>
+<li><strong>H · KV Heads</strong> — KV 头。压缩缓存的实际视图由后端定义。</li>
+<li><strong>C · Content</strong> — 每个位置、每个头的缓存内容维度，例如头向量或压缩缓存数据。</li>
+</ul>
+<p>从左到右是物理轴从外到内的顺序。<code>BLNHC</code> 是块 → 层 → 位置 → 头 → 内容。<code>BLHNC</code> 则是块 → 层 → 头 → 位置 → 内容。</p>
+<p><small>A5 的零层步长共享槽需要结合描述符和实际张量地址识别。</small></p>
+</section>
+<section id="cuda">
+<h2>CUDA · 一个物理 block 排放多层页</h2>
+<p><code>BLHNC</code> · 2200 个 block · 前缀按 640 token 对齐</p>
+<h3>CUDA 上两种布局在一页内怎么排</h3>
+<p>固定同一个 block 和同一层。假设这一页有 3 个位置和 2 个 KV 头，下图每格代表一个 C 维向量，按地址从左到右排列。</p>
+<div class="compare">
+<div class="card">
+<h4>BLNHC · 位置在外，头在内</h4>
+<div class="row"><div class="tile">位置 0<br>头 0 → 头 1</div><div class="tile">位置 1<br>头 0 → 头 1</div><div class="tile">位置 2<br>头 0 → 头 1</div></div>
+<p><code>元素偏移 = (n × H + h) × C + c</code></p>
+<p>固定位置时，各头的向量相邻。固定头时，下一位置跨 <code>H × C</code> 个元素。</p>
+</div>
+<div class="card">
+<h4>BLHNC · 头在外，位置在内</h4>
+<div class="compare"><div class="tile mint">头 0<br>位置 0 → 1 → 2</div><div class="tile mint">头 1<br>位置 0 → 1 → 2</div></div>
+<p><code>元素偏移 = (h × N + n) × C + c</code></p>
+<p>固定头时，各位置的向量相邻。下一位置跨 <code>C</code> 个元素。</p>
+</div>
+</div>
+<p><strong>读图示例。</strong> 从 0 开始计数，位置 1、头 0 的向量在 BLNHC 的第 2 格，在 BLHNC 的第 1 格。这个例子假设页内紧密排列。实际 kernel 按张量 stride 寻址，注意力公式相同。只有一个 KV 头时，两种页内排列一致。</p>
+<p><strong>这和 PR 的关系。</strong> 旧 UCM 已有特定的 CUDA BLNHC 处理路径。这个 PR 为 GLM-5.3-Flash 的 CUDA BLHNC 建立按组复制计划。HLA 拷贝的是连续字节区间，恢复时保持原始页内顺序，地址由复制列起点和物理 block stride 决定。</p>
+<div class="compare">
+<div class="card before"><h3>修改前</h3><p>vLLM 已分配 BLHNC。HLA 注册时拒绝该布局，服务启动中断。</p></div>
+<div class="card after"><h3>修改后</h3><p>HLA 用 <code>offset</code> 定位区间起点，用正 <code>layer_stride</code> 定位 block 内下一层，用 <code>block_stride</code> 定位下一块。</p></div>
+</div>
+<h3>Sparse MLA / Indexer 组的一个物理 block</h3>
+<div class="row">
+<div class="tile mint">Indexer 主缓存<br>起点 0 B<br>12 × 21,120 = 253,440 B</div>
+<div class="tile">Sparse MLA<br>起点 253,440 B<br>12 × 655,360 = 7,864,320 B</div>
+<div class="tile grey">本组不复制的剩余区间<br>26,112 B</div>
+</div>
+<p><small>图示未按字节比例绘制。两段合计复制 8,117,760 B，下一块仍要跳 8,143,872 B。</small></p>
+<p><code>层页地址 = base + block ID × block_stride + offset + 层序号 × layer_stride</code></p>
+<div class="demo"><label for="cuda-id">切换物理 block ID</label><input id="cuda-id" type="number" min="0" max="2199" value="1"><output id="cuda-addr" aria-live="polite"></output></div>
+</section>
+<section id="ascend">
+<h2>Ascend A5 · 不同缓存组复用物理槽</h2>
+<p><code>BLNHC</code> · 4839 个 block · 前缀按 1152 token 对齐</p>
+<style>
+.memory-diagram{margin:16px 0}.memory-diagram figcaption{margin-bottom:10px;font-weight:650}.memory-line{display:flex;gap:4px;align-items:stretch;flex-wrap:wrap;margin:8px 0}.memory-line span{padding:5px 10px;border:1px solid #c5d6e7;border-radius:5px;background:#edf4fb}.memory-line .state{background:#fff0ce}.memory-line .label{min-width:105px;background:white;border-color:transparent;font-weight:650}.memory-note{margin-top:10px;color:#465f76}
+</style>
+<p><strong>PR 前后，A5 的显存分配相同。</strong> vLLM-Ascend 早已分配好共享槽。这次改动让 UCM 能识别它。下面先用两个简化的内存图解释为什么旧路径会拒绝这份配置。</p>
+<div class="compare">
+<div class="card">
+<figure class="memory-diagram">
+<figcaption>旧 UCM 已支持的 layer-major 变体</figcaption>
+<div class="memory-line"><span class="label">同一缓存组</span><span>层 A</span><span>层 B</span></div>
+<div class="memory-line"><span class="label">层 A 区域</span><span>block 0</span><span>block 1</span><span>block 2</span></div>
+<div class="memory-line"><span class="label">层 B 区域</span><span>block 0</span><span>block 1</span><span>block 2</span></div>
+</figure>
+<p class="memory-note">一个组可以覆盖多层。读该组的 block 1 时，分别取层 A 和层 B 区域中的 block 1。旧代码用 <code>layer_stride &gt; block_stride</code> 识别这类多层描述符。</p>
+</div>
+<div class="card">
+<figure class="memory-diagram">
+<figcaption>A5 实测的零步长共享槽</figcaption>
+<div class="memory-line"><span>SFA 组</span><span class="state">KDA 组 1</span><span class="state">KDA 组 2</span><span class="state">KDA 组 3</span></div>
+<div aria-hidden="true">↓ 四组引用同一份大槽分配</div>
+<div class="memory-line"><span class="label">大槽</span><span>block 0</span><span>…</span><span>SFA · block 17</span><span>…</span><span class="state">KDA · block 42</span></div>
+</figure>
+<p class="memory-note">四个成员出现在同一描述符，<code>layer_stride=0</code>。每个组从自己的 block 表取编号。图中的 17 和 42 是寻址示例，位置未按比例绘制。</p>
+</div>
+</div>
+<h3>把同一份 A5 配置交给 PR 前后的 UCM</h3>
+<div class="compare">
+<div class="card before"><h3>修改前 · 注册中止</h3><p>收到 A5 的零步长描述符 → 无法匹配旧 layer-major 路径 → 抛出 <code>BLNHC is not supported</code>。</p><p>中间版本尝试用 CUDA 解析，随后因大槽跨四组触发单组校验。</p></div>
+<div class="card after"><h3>修改后 · 按组生成复制列</h3><p>识别零步长共享槽 → 从实际张量取 block 0 起点 → 按组建立复制列 → 用各组的 block ID 定位页。</p><p>恢复 SFA block 17 时只填 SFA 列。恢复 KDA block 42 时只填对应的 KDA 列。</p></div>
+</div>
+<div class="compare">
+<div class="tile">大槽 · 608,256 B 步长<br>SFA 和三个 KDA 组复用一份分配</div>
+<div class="tile mint">小槽 · 73,728 B 步长<br>Indexer 主缓存和环形 tail 共享<br>UCM 只为主缓存建前缀复制列</div>
+</div>
+<p><code>层页地址 = 实际张量的 block 0 起点 + 所属组的 block ID × block_stride</code></p>
+<div class="demo">
+<h3>在同一个大槽定位两个组</h3>
+<label for="sfa-id">SFA block ID</label><input id="sfa-id" type="number" min="0" max="4838" value="17">
+<label for="kda-id">KDA block ID</label><input id="kda-id" type="number" min="0" max="4838" value="42">
+<div class="row"><div class="tile" id="sfa-page"></div><div class="tile grey">同一份分配</div><div class="tile gold" id="kda-page"></div></div>
+<output id="ascend-addr" aria-live="polite"></output>
+<small>示例假设两个张量的 block 0 起点相同。实际字节数取自 A5 日志，A2 也已完成精度验证。</small>
+</div>
+</section>
+<section id="common">
+<h2>两端共用按组读写</h2>
+<div class="row"><div class="tile">平台分别解析描述符</div><div class="tile">用组 ID 和 block ID 生成地址</div><div class="tile">Store 保存或恢复该组的列</div></div>
+<p>HLA direct 给当前组的列填真实地址，其他列填 0。一次整块传输覆盖一个逻辑缓存组所需的区间。</p>
+<ul><li>FlashKDA 按 vLLM 上报的实际 block ID 保存边界 checkpoint。</li><li>Store 单独对齐物理 I/O 长度。例如有效复制 30,400,000 B，物理 I/O 使用 30,400,512 B。</li><li>CUDA BLHNC 缓存键包含落盘格式，dtype、层顺序或列长改变后旧键失效。</li></ul>
+<a href="https://github.com/ModelEngine-Group/unified-cache-management/pull/1833">查看 PR #1833</a>
+</section>
+</main>
+<script>
+const byId = (id) => document.getElementById(id);
+const format = new Intl.NumberFormat("en-US");
+const valid = (input) => input.value !== "" && input.checkValidity();
+function render() {
+    const cuda = byId("cuda-id");
+    const offset = Number(cuda.value) * 8143872;
+    byId("cuda-addr").textContent = valid(cuda)
+        ? "Indexer = base + " + format.format(offset) + " B ｜ MLA = base + " + format.format(offset + 253440) + " B"
+        : "请输入 0 到 2199 的整数。";
+    const sfa = byId("sfa-id");
+    const kda = byId("kda-id");
+    byId("sfa-page").textContent = valid(sfa) ? "SFA · block " + sfa.value : "SFA";
+    byId("kda-page").textContent = valid(kda) ? "KDA · block " + kda.value : "KDA";
+    byId("ascend-addr").textContent = valid(sfa) && valid(kda)
+        ? "SFA = base + " + format.format(Number(sfa.value) * 608256) + " B ｜ KDA = base + " + format.format(Number(kda.value) * 608256) + " B"
+        : "请输入 0 到 4838 的整数。";
+}
+for (const id of ["cuda-id", "sfa-id", "kda-id"]) byId(id).addEventListener("input", render);
+render();
+</script>
+</html>
