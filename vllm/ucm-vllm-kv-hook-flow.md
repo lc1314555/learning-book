@@ -25,6 +25,8 @@
 | Scheduler（EngineCore） | `Scheduler.connector` | `VLLM/vllm/v1/core/sched/scheduler.py:187` → `KVConnectorFactory.create_connector(role=SCHEDULER)` |
 | Worker（每个 TP/PP rank） | `kv_transfer_state._KV_CONNECTOR_AGENT` | `ASCEND/vllm_ascend/worker/worker.py:1297` → `ensure_kv_transfer_initialized` → `VLLM/vllm/distributed/kv_transfer/kv_transfer_state.py:86` |
 
+如何判断某个方法属于哪个进程，见附录 A.1；`base.py` 全部方法的功能说明见附录 A。
+
 ### 1.2 类层次
 
 ```text
@@ -455,3 +457,181 @@ Store 接口（`UCM/ucm/store/ucmstore_v1.py`）：
 5. **`request_finished` 返回 True**：表示 UCM 还在异步 dump，vLLM 暂不释放该请求的块，直到 `get_finished` 在 `finished_sending` 里报回该请求（`scheduler.py:3789-3792`）。
 6. **`handle_preemptions` 可能被调两次**（MRV2 的 Ascend 覆写 + `pre_forward`），UCM 实现幂等。
 7. **UCM 未实现的 hook**：`finish_forward`、`on_kv_cache_ready`、`unregister_kv_caches`、`restore_kv_caches`、`set_host_xfer_buffer_ops`、`get_kv_connector_kv_cache_events`、`take_events`、`on_new_request`、`may_load_async`、`has_pending_block_frees`、`reset_cache`，均走基类默认。
+
+---
+
+## 附录 A：`KVConnectorBase_V1` 接口全解
+
+`VLLM/vllm/distributed/kv_transfer/kv_connector/v1/base.py` 共 870 行，核心是 `KVConnectorBase_V1`（`:182`）。同一个连接器类会在两个进程里各建一个实例，状态不共享：Scheduler 进程一个，Worker 进程（每个 TP/PP rank）一个。
+
+第 8 节只列了 UCM 相关的 21 个 hook；本附录列出 `base.py` 的全部方法，以及各自的功能、调用方和所属进程。
+
+### A.1 如何判断一个方法属于哪个进程
+
+有四种办法，可靠性依次递增。
+
+#### 1. 看文件里的分区注释（最快，但不完全准）
+
+- 文件开头 docstring（`base.py:6-40`）分 "Scheduler-side" 和 "Worker-side" 两段列出了方法名。
+- 类体内有两个横幅：`# Worker-side methods`（`base.py:279-281`）和 `# Scheduler-side methods`（`base.py:539-541`）。
+
+这个分区只是约定，有例外：`shutdown`（`:499`）和 `get_kv_connector_stats`（`:506`）写在 Worker 区，但 Scheduler 也会调。
+
+#### 2. 看 `KVConnectorRole` 和实例创建点
+
+`KVConnectorRole`（`base.py:140-145`）的注释直接写明：
+
+```python
+class KVConnectorRole(enum.Enum):
+    # Connector running in the scheduler process
+    SCHEDULER = 0
+    # Connector running in the worker process
+    WORKER = 1
+```
+
+| 进程 | 创建点 | 存成 |
+|---|---|---|
+| Scheduler | `VLLM/vllm/v1/core/sched/scheduler.py:187-191` `create_connector(role=KVConnectorRole.SCHEDULER)` | `Scheduler.connector` |
+| Worker | `VLLM/vllm/distributed/kv_transfer/kv_transfer_state.py:86-90` `create_connector(role=KVConnectorRole.WORKER)` | 进程级全局 `_KV_CONNECTOR_AGENT` |
+
+Worker 侧实例由 `VLLM/vllm/v1/worker/gpu_worker.py:987` 或 `ASCEND/vllm_ascend/worker/worker.py:1297` 触发。工厂函数的注释（`VLLM/vllm/distributed/kv_transfer/kv_connector/factory.py:76-83`）也写了两类实例的职责边界。
+
+#### 3. 看调用方代码在哪个目录（最可靠）
+
+- **Scheduler 侧**：只有 `VLLM/vllm/v1/core/sched/scheduler.py` 里的 `self.connector.xxx(...)`，共 20 处。
+- **Worker 侧**：`vllm/v1/worker/` 和 `vllm/model_executor/layers/attention/` 里的 `get_kv_transfer_group().xxx(...)`（8 处直接调用）或 `self.kv_connector.xxx(...)`（集中在 `VLLM/vllm/v1/worker/gpu/kv_connector.py`）。
+
+一句话：**谁拿 `self.connector`，谁是 Scheduler；谁拿 `get_kv_transfer_group()`，谁是 Worker。**
+
+#### 4. 运行时判断
+
+`self._role`（`base.py:273`）和 `role` 属性（`base.py:276`）。UCM 里就有按角色分叉的例子：`UCMDirectConnector.__init__`（`ucm_connector.py:1749-1760`）在 Scheduler 侧建用于 lookup 的 Store，在 Worker 侧记录 device/rank 并建 `UCMWorkerMetadata`。
+
+### A.2 Worker 侧方法
+
+带 ★ 的是抽象方法，子类必须实现。`gpu/kv_connector.py` 指 `VLLM/vllm/v1/worker/gpu/kv_connector.py`，`kv_transfer_utils.py` 指 `VLLM/vllm/model_executor/layers/attention/kv_transfer_utils.py`，`attention/utils.py` 指 `ASCEND/vllm_ascend/attention/utils.py`。
+
+| 方法 | 行 | 调用方 | 功能 |
+|---|---|---|---|
+| `get_mem_pool_context` | 283 | `gpu_worker.py:992` | 返回自定义内存池上下文；`None` 表示用引擎默认池 |
+| `bind_connector_metadata` | 290 | `gpu/kv_connector.py:98` | 绑定 Scheduler 下发的本 step 元数据 |
+| `clear_connector_metadata` | 303 | `gpu/kv_connector.py:173 / 184` | 前向结束后解绑 |
+| `_get_connector_metadata` | 311 | 连接器内部 | 取当前绑定的元数据，未绑定则断言失败 |
+| `has_connector_metadata` | 324 | `kv_transfer_utils.py:47`；`attention/utils.py:579 / 596` | attention 层 hook 的开关 |
+| `register_kv_caches` | 333 | `gpu/kv_connector.py:72` | KV cache 分配完后注册（拿指针、建 Store） |
+| `on_kv_cache_ready` | 343 | `VLLM/vllm/v1/worker/worker_base.py:163` | 延迟注册的收尾，必须在有限时间内返回 |
+| `unregister_kv_caches` | 355 | `gpu_worker.py:375 / 421`；`extensible_kv_cache.py:793` | sleep 前撤销注册 |
+| `restore_kv_caches` | 360 | `gpu_worker.py:410`；`extensible_kv_cache.py:760` | wake 后重做注册 |
+| `set_host_xfer_buffer_ops` | 364 | `gpu/kv_connector.py:73` | 注入 host↔device 拷贝算子 |
+| `finish_forward` | 371 | `gpu/kv_connector.py:142` | 通知"模型本 step 不再读 KV" |
+| `reset_capture_state` | 375 | `gpu/kv_connector.py:145`；`gpu/model_runner.py:1231` | 重置 capture 图期间被改动的状态 |
+| `handle_preemptions` | 379 | `gpu/kv_connector.py:97`；`ASCEND/.../worker/v2/model_runner.py:679` | 抢占或块被回收前，处理在途的异步 save |
+| ★ `start_load_kv` | 386 | `gpu/kv_connector.py:135 / 138` | 开始加载 KV（可异步） |
+| ★ `wait_for_layer_load` | 403 | `kv_transfer_utils.py:51`；`attention/utils.py:582` | 阻塞直到某层 Load 完成 |
+| ★ `save_kv_layer` | 417 | `kv_transfer_utils.py:57`；`attention/utils.py:599` | 开始保存某层 KV（可异步） |
+| ★ `wait_for_save` | 439 | `gpu/kv_connector.py:158 / 183` | 提交 save 并做必要同步，每 step 一次（含空 step） |
+| `get_finished` | 451 | 经 `get_transfer_results` 间接调用 | 返回 (发送完成, 接收完成) 的请求 id |
+| `get_transfer_results` | 469 | `gpu/kv_connector.py:159` | 一次性返回发送完成、接收完成、接收失败 |
+| `get_block_ids_with_load_errors` | 479 | `gpu/kv_connector.py:163` | 上报加载失败的块 id |
+| `shutdown` | 499 | `kv_transfer_state.py:96` | 进程退出时收尾（Scheduler 也调 `scheduler.py:3517`） |
+| `get_kv_connector_stats` | 506 | `gpu/kv_connector.py:164` | 指标（Scheduler 也调 `scheduler.py:2707`） |
+| `get_kv_connector_kv_cache_events` | 510 | `gpu/kv_connector.py:165` | 采集本区间的 KV cache 事件 |
+| `get_handshake_metadata` | 517 | `gpu_worker.py:923` | Worker → Scheduler 的带外握手元数据 |
+| `build_connector_worker_meta` | 529 | `gpu/kv_connector.py:167` | Worker → Scheduler 的本 step 元数据 |
+
+**Worker 侧的功能**：拿 KV cache 指针做实际的搬运。前向开始前接收 Scheduler 的计划（bind），前向中按层做 Load 等待和 Dump 提交，前向结束后做同步并把结果报回 Scheduler。
+
+### A.3 Scheduler 侧方法
+
+| 方法 | 行 | 调用方 | 功能 |
+|---|---|---|---|
+| `bind_kv_cache_manager` | 543 | `scheduler.py:398` | 绑定 Scheduler 的 cache manager |
+| `bind_gpu_block_pool` | 548 | `base.py:546` | 绑定 GPU block pool（引用计数、遍历前缀缓存） |
+| `get_loaded_kv_cache_group_ids` | 558 | `scheduler.py:1498 / 3653` | 本次 Load 恢复了哪些 KV 组（用于跳过清零） |
+| ★ `get_num_new_matched_tokens` | 569 | `scheduler.py:1161` | 外部缓存还能提供多少 token；返回 `None` 表示"还没查完，稍后再问" |
+| `get_external_cache_hit_sources` | 603 | `scheduler.py:1554 / 3331` | 按来源（HOST/DISK/P2P）拆分命中数 |
+| ★ `update_state_after_alloc` | 622 | `scheduler.py:1536 / 3321` | 块分配后更新状态；异步 Load 时可能被调两次 |
+| ★ `build_connector_meta` | 648 | `scheduler.py:1821` | 生成本 step 下发给 Worker 的元数据；调用即重置内部状态 |
+| `on_new_request` | 666 | `scheduler.py:3131` | 新请求进入时记账 |
+| `may_load_async` | 674 | `scheduler.py:2837` | 该请求是否可能异步加载（需足够廉价） |
+| `update_connector_output` | 686 | `scheduler.py:3775` | 消化 Worker 上报的结果 |
+| `request_finished` | 696 | `scheduler.py:3583` | 请求结束、块释放前调一次；返回 `True` 表示由连接器接管块的异步释放 |
+| `register_finished_partial_tail` | 717 | `scheduler.py:3571` | 结束时登记 partial tail 的来源 |
+| `take_events` | 730 | `scheduler.py:2740` | 取走新产生的 KV cache 事件 |
+| `has_pending_block_frees` | 739 | `scheduler.py:911` | 是否有待释放的块（影响抢占决策） |
+| `has_pending_push_work` | 743 | `scheduler.py:3368` | 是否有 push 模式的工作需要引擎继续空转 |
+| `get_finished_count` | 796 | `VLLM/vllm/distributed/kv_transfer/kv_connector/utils.py:145` | 期望的完成计数（默认 `world_size`） |
+| `set_xfer_handshake_metadata` | 817 | `base.py:840` | Scheduler 接收 Worker 的握手元数据 |
+| `set_xfer_handshake_metadata_pp_aware` | 828 | `VLLM/vllm/v1/engine/core.py:979` | 同上，键为 `(pp_rank, tp_rank)` |
+| `reset_cache` | 858 | `scheduler.py:3427` | 重置连接器内部缓存 |
+
+另有 `SupportsHMA.request_finished_all_groups`（`base.py:109`），由 `scheduler.py:3587` 调用，属于 Scheduler 侧。
+
+**Scheduler 侧的功能**：只做决策，不碰 KV 张量。回答"外部缓存能命中多少"，决定加载哪些块、卸载哪些块，把计划打包成 `KVConnectorMetadata` 下发，再消化 Worker 报回的结果。
+
+### A.4 不分侧或两边都会用到的
+
+| 方法 | 行 | 说明 |
+|---|---|---|
+| `role` | 276 | 当前实例角色，两边都用 |
+| `supports_divergent_local_hybrid_hits` | 190 | 能力声明，Scheduler 读（`scheduler.py:671`） |
+| `requires_kv_delivery` | 217 | Scheduler 读（`scheduler.py:211`） |
+| `supports_lookahead_block_hashes` | 199 | 类方法，创建 Scheduler 连接器时检查（`factory.py:64`） |
+| `kv_cache_access` | 207 | 类方法，决定 KV cache 分配方式（`factory.py:150`、`config/kv_transfer.py:200`） |
+| `supports_sleep_mode` | 229 | 类方法（`config/vllm.py:1352`） |
+| `only_restores_canonical_kv` | 234 | 类方法（`kv_connector/utils.py:126`） |
+| `requests_sliding_window_replay` | 244 | 类方法（`models/deepseek_v4/compressor.py:63`） |
+| `get_required_kvcache_layout` | 756 | 类方法（`kv_connector/utils.py:109`） |
+| `requires_piecewise_for_cudagraph` | 775 | 类方法（`config/vllm.py:2099`） |
+| `build_kv_connector_stats` | 808 | 类方法，指标重建（`kv_connector/v1/metrics.py:72`） |
+| `build_prom_metrics` | 845 | 类方法（`kv_connector/v1/metrics.py:167`） |
+
+`@classmethod` 是在类上调用，不依赖实例，所以不属于任何一侧的"进程内状态"。
+
+### A.5 文件里的其他类和辅助定义
+
+| 定义 | 行 | 用途 |
+|---|---|---|
+| `CopyBlocksOp` | 75 | host↔device 拷贝算子的类型别名 |
+| `KVConnectorTransferResults` | 90 | `get_transfer_results` 的返回值 |
+| `SupportsHMA` | 102 | 混合内存分配器能力标记；`request_finished_all_groups`（109）是 Scheduler 侧抽象方法 |
+| `KVConnectorRole` | 140 | 角色枚举 |
+| `KVConnectorHandshakeMetadata` | 148 | 带外握手元数据基类 |
+| `KVConnectorMetadata` | 156 | Scheduler → Worker 的元数据基类（UCM 的 `UCMConnectorMetadata` 继承它） |
+| `KVConnectorWorkerMetadata` | 164 | Worker → Scheduler 的元数据基类；`aggregate`（175）在聚合各 rank 输出时调用 |
+
+### A.6 必须实现的抽象方法
+
+| 侧 | 方法 | 行 |
+|---|---|---|
+| Worker | `start_load_kv` | 386 |
+| Worker | `wait_for_layer_load` | 403 |
+| Worker | `save_kv_layer` | 417 |
+| Worker | `wait_for_save` | 439 |
+| Scheduler | `get_num_new_matched_tokens` | 569 |
+| Scheduler | `update_state_after_alloc` | 622 |
+| Scheduler | `build_connector_meta` | 648 |
+| Scheduler（声明支持 HMA 时） | `request_finished_all_groups` | 109 |
+| Worker（自定义 worker 元数据时） | `KVConnectorWorkerMetadata.aggregate` | 175 |
+
+### A.7 一个 step 的调用顺序
+
+**Scheduler 进程**：`get_num_new_matched_tokens`（新请求）→ `get_loaded_kv_cache_group_ids`（异步 Load 时）→ `update_state_after_alloc` → `get_external_cache_hit_sources` → `build_connector_meta` →（Worker 返回后）`update_connector_output` →（请求结束）`request_finished`。
+
+**Worker 进程**：`handle_preemptions` → `bind_connector_metadata` → `start_load_kv` → 逐层 `wait_for_layer_load` / 前向 / `save_kv_layer` → `finish_forward` → `wait_for_save` → `get_transfer_results` → `build_connector_worker_meta` → `clear_connector_metadata`。
+
+两个进程之间只靠两种对象通信：Scheduler → Worker 用 `KVConnectorMetadata`（放在 `SchedulerOutput.kv_connector_metadata`），Worker → Scheduler 用 `KVConnectorOutput`（放在 `ModelRunnerOutput.kv_connector_output`，由 `KVOutputAggregator` 聚合各 rank）。
+
+### A.8 自己验证某个方法属于哪一侧
+
+```powershell
+# Scheduler 侧调用点
+rg -n "self\.connector\.[a-z_]+\(" C:\github项目\lc-codebase\vllm\vllm\v1\core\sched\scheduler.py
+
+# Worker 侧调用点
+rg -n "get_kv_transfer_group\(\)\.[a-z_]+\(|self\.kv_connector\.[a-z_]+\(" `
+   C:\github项目\lc-codebase\vllm\vllm\v1\worker `
+   C:\github项目\lc-codebase\vllm\vllm\model_executor\layers\attention
+```
+
+如果某个方法在两边都搜得到（比如 `shutdown`、`get_kv_connector_stats`），说明两个进程都会调，实现时要按 `self._role` 区分。
