@@ -20,6 +20,31 @@
 
 [0.34 缓存接口](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/kv_cache_interface.py#L630) 定义了 `FullAttentionSpec` 和 `UniformTypeKVCacheSpecs`。[0.35 缓存接口](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/kv_cache_interface.py#L457-L560) 不再导出这两个类。`KVCacheSpec` 和 `MambaSpec` 仍存在。
 
+#### 0.34 如何用类型传递信息
+
+先区分这两个类各自解决的问题。假设模型有两层，名字分别为 `L0`、`L1`。UCM 需要知道它们各自的 KV 怎样存，还需要知道整组历史 KV 应该保留多久。
+
+| 0.34 的名字 | 它回答的问题 | UCM 以前怎样用 |
+|---|---|---|
+| `FullAttentionSpec` | 这份规格是否属于全注意力这一类？ | 通过 `isinstance` 判断，继承该类的 MLA 规格也会通过 |
+| `UniformTypeKVCacheSpecs` | 组里是否把多层规格包装在一个对象内？ | 如果是，拆开内部字典，分别取出 L0 和 L1 的规格 |
+
+#### 0.35 为什么可以去掉这两个类
+
+新版把以上两个问题分别交给组管理器和逐层字典。可以按下面的方式理解这次拆分。图中只画 UCM 用到的部分。
+
+```text
+0.34  拿到组的单个 Spec
+      ├─ 检查是否为包装类 → 决定要不要拆出每层规格
+      └─ 检查具体 Spec 类型 → 推断该层采用哪种注意力策略
+
+0.35  拿到 Group
+      ├─ kv_cache_specs   → 直接按层名查布局
+      └─ manager_config  → 查整组的块分配和保留策略
+```
+
+因此，旧类消失并不意味着新版取消了全注意力或多层共用块表。变化在于 UCM 需要从两个不同的位置取得原有信息。第 2 节解释如何找层，第 3 节解释如何识别策略。
+
 ### 对 UCM 的影响
 
 [hla_connector.py:23](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hla_connector.py#L23) 在模块顶层执行下面的导入。
@@ -50,6 +75,38 @@ from vllm.v1.kv_cache_interface import (
 | 组内层名 | `group.layer_names` | 仍可用 `group.layer_names` |
 | 每层规格 | 组共用一个 Spec，或由包装对象保存逐层规格 | `group.kv_cache_specs` 直接保存层名到 Spec 的字典 |
 | 块表每块覆盖的 Token 数 | 从组级 Spec 读取 | `group.block_size` |
+
+#### 0.34 读取同一层有两条路径
+
+假设要为 `L1` 注册缓存。旧版先取 `group.kv_cache_spec`，再看它是否包装了多层规格。下面用 A、B 代表两份层规格，图中省略与本例无关的字段。
+
+```text
+情况一：L0 和 L1 使用同一份合并规格
+group
+├─ layer_names = ["L0", "L1"]
+└─ kv_cache_spec = A                   → L1 也使用 A
+
+情况二：各层有自己的规格
+group
+├─ layer_names = ["L0", "L1"]
+└─ kv_cache_spec = UniformTypeKVCacheSpecs
+   └─ kv_cache_specs = {"L0": A, "L1": B}  → L1 使用 B
+```
+
+这解释了旧代码为什么先读单数 `kv_cache_spec`，再从它里面尝试读复数 `kv_cache_specs`。两个字段原来位于不同层级。
+
+#### 0.35 读取同一层只走一条路径
+
+```text
+group
+├─ kv_cache_specs = {"L0": A, "L1": B}  → group.kv_cache_specs["L1"] 得到 B
+├─ block_size = 16                     → 一格块表对应 16 个 Token
+└─ manager_config                      → 两层共用的块管理策略
+```
+
+若两层使用相同规格，字典仍有两个层名，都可指向 A。新版的 `layer_names` 直接从字典键生成。这样即使两层共用块表，也始终能根据层名找回自己的规格。
+
+[0.35 的 from_layers()](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/kv_cache_interface.py#L708-L734) 在建组时检查管理策略、块大小和 DCP 分片标记一致。它没有要求两个层的所有物理属性逐项相等。因此“共用块表”只能说明两层如何一起索引 Block，不能据此推断两个层每块占用的字节数相同。
 
 ### 对 UCM 的影响
 
@@ -93,6 +150,38 @@ def table_block_size(group):
 
 [0.34 的 MLAAttentionSpec](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/kv_cache_interface.py#L741) 继承 `FullAttentionSpec`。[0.35](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/kv_cache_interface.py#L526) 改为继承 `AttentionSpec`。新版每层 Spec 描述存储格式，组的 [ManagerConfig](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/kv_cache_interface.py#L170-L188) 提供 `manager_cls` 和 `params`，描述块管理策略。
 
+#### 0.34 可以从类继承关系推断一部分行为
+
+在旧版中，UCM 看到 `MLAAttentionSpec` 对象时，检查它是否属于 `FullAttentionSpec` 会得到 True。原因可以从下面的继承树直接看出来。
+
+```text
+0.34  AttentionSpec
+      ├─ FullAttentionSpec
+      │  └─ MLAAttentionSpec          ← 继承全注意力规格
+      └─ SlidingWindowSpec
+         └─ SlidingWindowMLASpec      ← 继承滑窗规格
+
+0.35  AttentionSpec
+      └─ MLAAttentionSpec             ← 只看这个名字无法判断保留策略
+```
+
+旧版已经有 [FullAttentionManager 和 SlidingWindowManager](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/core/single_type_kv_cache_manager.py#L744-L955)。这次真正变化的是，组配置显式保存了选用哪个管理器以及它需要的参数，UCM 无须再从层类型反推。
+
+#### 0.35 同一种层布局可以搭配不同管理策略
+
+[KVCacheLayerConfig](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/kv_cache_interface.py#L658-L682) 把一层的信息拆成 `spec` 和 `manager_config`。前者说明一块数据如何表示，后者包含管理器类 `manager_cls` 和参数 `params`。成组后，各层保留自己的 Spec，整组共享一份管理器配置。
+
+例如，以下两个组都使用 MLA 格式保存状态。为了单独说明保留规则，假设没有额外保留、共享引用和投机解码。
+
+| 观察项 | 组 A | 组 B |
+|---|---|---|
+| 层规格 | `MLAAttentionSpec` | `MLAAttentionSpec` |
+| 组管理器 | `FullAttentionManager` | `SlidingWindowManager` |
+| 处理较长序列时 | 后续计算仍可访问完整历史 | 窗口之外的旧块可以按策略释放 |
+| 仅检查是否为 `AttentionSpec` | True | True |
+
+最后一行说明为什么简单扩大类型判断会出错。UCM 需要区分 A 和 B，而单看层类型只能得到两个相同的答案。
+
 ### 对 UCM 的影响
 
 [HLA 布局判断](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hla_connector.py#L2117) 需要同时发现全注意力和 Mamba 状态才返回 True。旧实现的关键逻辑如下。
@@ -124,6 +213,32 @@ has_mamba_align |= is_mamba_align_kv_cache_spec(spec)
 
 [新版 group.prefix_cacheable](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/kv_cache_interface.py#L747-L757) 调用管理器的 `prefix_cacheable(manager_config)`。允许外部传输的组未必允许按前缀哈希持久化。
 
+#### 0.34 先问这一组的 Spec
+
+前缀缓存资格回答的是“这组状态能否按历史 Token 的哈希保存，之后再用于其他请求”。它和“这组数据能否被传给另一个 Worker”是两个不同问题。
+
+在 0.34，若组使用一个普通 Spec，就直接读它的 `prefix_cacheable`。若组使用 [UniformTypeKVCacheSpecs](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/kv_cache_interface.py#L1340-L1347)，包装对象会计算 `all(spec.prefix_cacheable ...)`，要求组内每层都允许前缀缓存。
+
+#### 0.35 由组的分配策略给出答案
+
+现在 `group.prefix_cacheable` 是一个计算属性。读取时，vLLM 先找到该组的管理器，再让管理器根据配置返回 True 或 False。以滑窗管理器为例，如果这一组可以在命中后重算出来，就可以不把它写进前缀缓存。
+
+```text
+0.34  cfg → group → kv_cache_spec → prefix_cacheable
+0.35  cfg → group → prefix_cacheable
+                      └─ manager_cls.prefix_cacheable(manager_config)
+```
+
+假设一个请求有三组数据，下表给出一次具体的筛选过程。
+
+| 原始组号 | 允许外部传输 | 管理器允许前缀缓存 | 进入外部前缀缓存？ |
+|---|---|---|---|
+| 0 | 是 | 是 | 是 |
+| 1 | 是 | 否，状态可以重建 | 否 |
+| 2 | 否 | 是 | 否 |
+
+两版都先筛出可传输组 `(0, 1)`，再筛出可做外部前缀缓存的组 `(0,)`。变化只发生在第二步读取资格的地方。若 UCM 在新版仍查每层 Spec 并把缺失字段当作 True，组 1 就会被错误放行。
+
 ### 对 UCM 的影响
 
 [HLA 前缀判断](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hla_connector.py#L173) 与 [HMA 临时组识别](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hma_connector.py#L1266) 都对旧属性使用默认值 True。即使把第 2 节的遍历修好，若仍从单层 Spec 取值，属性缺失时也不会报错，实际不可缓存的组就可能进入保存或查询流程。
@@ -148,6 +263,41 @@ has_mamba_align |= is_mamba_align_kv_cache_spec(spec)
 |---|---|---|
 | 窗口长度，决定保留多少历史 Token | `spec.sliding_window` | 确认是窗口管理器后读取 `group.manager_config.params.sliding_window` |
 | 命中后需要重算的 Token 数 | `group.kv_cache_spec.prefix_replay_tokens` | `group.prefix_replay_tokens` |
+
+#### 0.34 滑窗 MLA 把窗口与重算规则都放在 Spec 里
+
+先看同一个请求中两个看似相近的数字。窗口长度表示 Attention 计算要看的范围，重算长度表示前缀命中后需要重新执行多少个末尾 Token。窗口为 128，并不意味着每次命中都要重算 128 个 Token。
+
+[0.34 的 SlidingWindowMLASpec](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/kv_cache_interface.py#L1022-L1050) 从父类继承 `sliding_window`，自己保存 `bounded_replay`。它的两个属性可简化为：
+
+```python
+prefix_cacheable = not spec.bounded_replay
+prefix_replay_tokens = spec.sliding_window if spec.bounded_replay else 0
+```
+
+也就是说，0.34 已支持命中后重算窗口。旧版 UCM 只要持有这一层的 Spec，就能读到这三个结果。
+
+#### 0.35 由窗口管理器根据组参数分别回答三个问题
+
+```python
+# 前提是已经确认该组使用 SlidingWindowManager
+params = group.manager_config.params
+window = params.sliding_window       # Attention 的窗口长度
+cacheable = group.prefix_cacheable   # 是否保存这一组历史状态
+replay = group.prefix_replay_tokens  # 这一组要求重算的长度
+```
+
+管理器判断缓存资格时还考虑 `rebuilt_by_replay`。这个标记表示另一组发起的重算已经足以重建本组状态。因此本组可以既不保存历史状态，也不单独要求重算。不能用 `replay == 0` 推断这组一定要保存。
+
+**用一次 512 Token 的前缀命中理解重算。** 假设窗口为 128，并忽略块对齐和其他调度限制。如果窗口状态也能直接恢复，该组不额外要求重算。如果开启 `bounded_replay`，则需要重新计算末尾的 128 个 Token 来建立窗口状态。
+
+```text
+命中的 512 个 Token
+1 ─────────────────────────── 384 │ 385 ────────── 512
+         可复用的前段               │   重算窗口的末段
+```
+
+这个例子说明计算范围。它并不表示 UCM 应在上报每次命中时自行减去 128，实际重算要和调度器的处理配合，避免重复扣除。
 
 ### 对 UCM 的影响
 
@@ -174,6 +324,33 @@ has_mamba_align |= is_mamba_align_kv_cache_spec(spec)
 ### 版本变化
 
 [0.34 MambaSpec](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/kv_cache_interface.py#L1121-L1133) 有 `mamba_cache_mode` 字符串。[0.35 MambaSpec](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/kv_cache_interface.py#L551-L563) 删除了该字段。[MambaManager.Params](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/core/single_type_kv_cache_manager.py#L1852-L1899) 提供 `enable_prefix_caching` 和 checkpoint 参数。没有可以直接替换旧 `"align"` 判断的同名字段。
+
+#### 0.34 为什么会检查 align
+
+普通 Attention 读取历史 KV。Mamba 这类递推计算还需要知道“已经处理到某个位置时，累积状态是什么”。这里把某个 Token 边界保存下来的状态称作检查点（checkpoint）。只有恢复到对应位置的状态，才能从后续 Token 正确接着算。
+
+0.34 的 `MambaSpec` 同时携带状态形状、数据类型、模式字符串和块预留参数。UCM 用 `mamba_cache_mode == "align"` 识别需要按对齐边界处理的状态组。上游在[计算内存上限](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/kv_cache_interface.py#L1168-L1185)时也根据配置中的模式选择分支。
+
+#### 0.35 哪些信息保留，哪些信息换了位置
+
+| 信息 | 0.34 | 0.35 |
+|---|---|---|
+| 状态张量形状、数据类型 | `MambaSpec.shapes / dtypes` | 仍在 `MambaSpec` |
+| 判断是否采用前缀缓存分配策略 | 旧配置检查 `mamba_cache_mode == "align"` | 管理器检查 `params.enable_prefix_caching` |
+| 投机解码预留块数 | `spec.num_speculative_blocks` | `params.num_speculative_blocks` |
+| Prefill 检查点预留块数 | `spec.num_prefill_checkpoint_blocks` | `params.num_prefill_checkpoint_blocks` |
+| 检查点对齐要求 | `spec.prefill_checkpoint_alignment` | `params.prefill_checkpoint_alignment` |
+
+这里的 `params` 来自 `group.manager_config.params`。后三项用于说明分配职责的迁移，UCM 当前直接报错的是模式字段访问。
+
+用同一组数字对照两版的分配计算。假设投机解码预留 1 块，Prefill 检查点预留 2 块。旧版计算字节数，新版 [MambaManager](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/core/single_type_kv_cache_manager.py#L1884-L1897) 先计算块数。将旧版结果除以每页字节数后，可以比较两者。
+
+| 分支 | 0.34 进入条件 | 0.35 进入条件 | 本例的预留上限 |
+|---|---|---|---|
+| 考虑前缀检查点 | 模式为 align | 启用前缀缓存 | 2 + 1 + 2 = 5 块 |
+| 只保留基本状态和投机块 | 其余模式 | 未启用前缀缓存 | 1 + 1 = 2 块 |
+
+这个对照只说明分配公式迁到了哪里。启用前缀缓存表示管理器允许这种分配，并不能证明某个请求已经保存了可加载的检查点。
 
 ### 对 UCM 的影响
 
@@ -203,6 +380,40 @@ return isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align"
 ### 版本变化
 
 [Ascend Worker 的兼容分支](https://github.com/vllm-project/vllm-ascend/blob/95a30ef09df6193e3cc301751151a22f527f7b21/vllm_ascend/worker/utils.py#L318-L330) 对 0.34 从 `group.kv_cache_spec.block_size` 读取块表大小。新版分支从 `group.block_size` 读取块表大小，从 `group.kv_cache_specs` 读取每层布局。
+
+#### 先区分三种计量单位
+
+| 量 | 单位 | 对应问题 |
+|---|---|---|
+| 逻辑跨度 | Token / 块 | 一个块号覆盖请求中的哪段 Token？ |
+| 物理行数 | 状态行 / 块 | 设备实际保存了多少行压缩状态？ |
+| 内存跨度 | 字节 / 块 | 相邻物理块的起始地址相差多少？ |
+
+#### 同一个压缩块，两个版本怎样查
+
+下面按 Ascend 主线的两个读取分支简化，假设 `L0` 是组内目标层。旧版合并规格直接适用于 L0，若遇到包装对象则取出对应层。
+
+```python
+# 0.34 分支
+layout = group.kv_cache_spec
+manager_block_size = layout.block_size
+if isinstance(layout, UniformTypeKVCacheSpecs):
+    layout = layout.kv_cache_specs["L0"]
+
+# 主线中使用新组结构的分支
+manager_block_size = group.block_size
+layout = group.kv_cache_specs["L0"]
+```
+
+拿到层规格后还需要判断它采用哪种计量约定。以下是 [UCM 现有换算逻辑](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hma_connector.py#L1142-L1165) 可处理的三种输入。它们描述的是同一个压缩块。
+
+| 层规格报告的内容 | 怎样解释 | 逻辑跨度 | 物理行数 |
+|---|---|---:|---:|
+| `block_size=128`、`tokens_per_state=4`、`num_states=32` | 检查 32 × 4 = 128 | 128 | 32 |
+| 只给块大小 128 和压缩比 4，已知报告逻辑跨度 | 128 ÷ 4 | 128 | 32 |
+| 只给块大小 32 和压缩比 4，已知报告物理行数 | 32 × 4 | 128 | 32 |
+
+这三行是不同的规格约定，不能按版本号假定 0.34 总给物理值、0.35 总给逻辑值。版本变化明确的是取得组和层信息的入口。压缩换算要继续依据层规格和运行时约定。
 
 ### 对 UCM 的影响
 
