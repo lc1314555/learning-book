@@ -6,6 +6,29 @@
 
 **当前 UCM 的常规和 Lite Connector 路径无法直接使用原生 vLLM 0.35.0。** 两条路径都在选择模型对应的 Connector 前导入 HLA 模块。该模块引用了新版已经删除的类型，所以普通 Full Attention 模型也可能在初始化阶段失败。修复导入后，还要处理缓存组结构、Mamba 状态、Block ID 映射和投机推理哈希。
 
+### 先看一个普通模型的启动过程
+
+假设模型只有 Full Attention，配置使用普通 UCM Connector。可能会有两个疑问，为什么这个模型要改 HLA，为什么改完 import 仍然起不来？沿着初始化顺序看，答案就很清楚。
+
+```text
+创建 UCM Connector
+  ├─ Lite 路径 ────────┐
+  ├─ 耗时监控路径 → 单独初始化监控 Connector 并返回
+  └─ 常规路径 ────────┤
+                      ↓
+              导入 HLA、HMA 模块         ← 第一处，旧类型导入失败
+                      ↓
+              读取各缓存组，判断模型布局   ← 第二处，旧 group 属性失效
+                      ↓
+              选择普通、FAWA 或 HLA 实现
+                      ↓
+              注册缓存并处理请求         ← 第三处，验证哈希和组映射
+```
+
+**读代码时可以按问题选章节。** 启动报错先看 3.1 至 3.2，混合模型状态恢复看 3.3，命中缓存后结果不一致看 3.4 至 4.1，NPU 逐层传输看第 6 节。第 7、8 节给出改动顺序和验收办法。
+
+### 本次比较的是哪些版本
+
 | 仓库 | 对比基线 | 范围 |
 |---|---|---|
 | vLLM | [v0.34.0](https://github.com/vllm-project/vllm/releases/tag/v0.34.0)（`62d4bc3c`）→ [v0.35.0](https://github.com/vllm-project/vllm/releases/tag/v0.35.0)（`4cc0dd4c`） | [正式标签差异](https://github.com/vllm-project/vllm/compare/v0.34.0...v0.35.0) |
@@ -44,7 +67,59 @@ vLLM 0.35 还涉及模型增删、Attention 与 MoE 内核、量化、权重传�
 - [Lite 路径第 4253 行](../../lc-codebase/unified-cache-management/ucm/integration/vllm/ucm_connector.py#L4253) 同样在分派前导入这些模块。
 - 耗时监控分支在常规导入之前返回，不能用该分支启动成功证明普通 Connector 已兼容。
 
+把 [UCM 分派入口](../../lc-codebase/unified-cache-management/ucm/integration/vllm/ucm_connector.py#L4290) 的常规路径简化后，执行顺序如下。
+
+```python
+# 第一步，Python 必须先执行 hla_connector.py 的模块顶层代码
+from ucm.integration.vllm.hla_connector import (
+    UCMHybridLinearAttentionConnector,
+    UCMHybridLinearAttentionLayerWiseConnector,
+    uses_packed_hla_layout,
+)
+from ucm.integration.vllm.hma_connector import UCMFAWAConnector
+
+# 第二步，走到这里才开始判断模型布局
+is_fawa = UCMFAWAConnector.can_handle_kv_cache_config(kv_cache_config)
+```
+
+第一步会触发 HLA 模块里的这段导入。
+
+```python
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,         # 0.35 已删除
+    KVCacheSpec,
+    MambaSpec,
+    UniformTypeKVCacheSpecs,   # 0.35 已删除
+)
+```
+
+因此即使模型没有 Mamba 层，Python 也得先解析这两个名字。单独把 HLA 改成延迟导入，可能让部分模型绕过这次报错，却没有解决布局判断本身的旧依赖。首个验收点应同时覆盖模块导入、普通路径和 Lite 路径实例化。
+
 ### 3.2 从单个 Spec 迁移到每层 Spec
+
+先看同一组两层 Attention 在两个版本中分别怎样表示。以下是字段关系示意，省略了与本例无关的字段。
+
+```text
+0.34  KVCacheConfig.kv_cache_groups[0]
+      └─ KVCacheGroupSpec
+         ├─ layer_names = ["layer_0", "layer_1"]
+         └─ kv_cache_spec
+            ├─ 情况 A：一个合并后的 Spec
+            └─ 情况 B：UniformTypeKVCacheSpecs
+                       └─ kv_cache_specs = {层名 → 每层 Spec}
+
+0.35  KVCacheConfig.kv_cache_groups[0]
+      └─ KVCacheGroup
+         ├─ kv_cache_specs
+         │  ├─ "layer_0" → 该层 Spec
+         │  └─ "layer_1" → 该层 Spec
+         ├─ block_size
+         └─ manager_config
+            ├─ manager_cls → 哪种管理器分配、回收 Block
+            └─ params      → 该管理器的参数
+```
+
+旧代码习惯从一个对象回答两个问题。**这层 KV 在内存中怎样存？这组 Block 在请求推进时怎样分配和保留？** 在 0.35 中，前一个问题要查每层的 Spec 和布局，后一个问题要查管理器及其参数。两层即使具有相同的数据类型和 Head Size，也不能据此断定它们采用相同的窗口保留策略。
 
 | 关注点 | 0.34 | 0.35 |
 |---|---|---|
@@ -55,6 +130,30 @@ vLLM 0.35 还涉及模型增删、Attention 与 MoE 内核、量化、权重传�
 | 布局与分片 | 依赖旧 Spec 字段 | 逐层 Spec、[KVCacheLayout](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/kv_cache_layout.py)、`dcp_sharded`、`host_resident` |
 
 将单数属性改成复数后，返回值是字典。直接取首层可能丢失同组不同层的布局差异。将 `FullAttentionSpec` 别名设为 `AttentionSpec` 也无法区分不同分配策略。
+
+以 HMA 第 89 行为例，原有代码先拿组级 Spec，再尝试从内部取第一层。
+
+```python
+group = kv_cache_config.kv_cache_groups[group_id]
+spec = group.kv_cache_spec
+nested = getattr(spec, "kv_cache_specs", None)
+spec = next(iter(nested.values())) if nested else spec
+```
+
+在 0.35 中，第二行就可能抛出 `AttributeError`，第三行的 `getattr` 无法兜底。若目的是读取每一层的布局，可以按下面的方式访问新结构。
+
+```python
+group = kv_cache_config.kv_cache_groups[group_id]
+for layer_name, spec in group.kv_cache_specs.items():
+    # 逐层读取布局。只有验证相关字段相同后，才能共用组级描述。
+    inspect_layout(layer_name, spec)  # 示意函数
+
+# 若目的是判断分配策略，则查看管理器
+manager_cls = group.manager_config.manager_cls
+params = group.manager_config.params
+```
+
+下面这些调用点要按各自用途迁移。读取层形状、判断窗口策略、决定是否保存到外部缓存，分别需要不同的信息。
 
 | UCM 位置 | 要检查的逻辑 |
 |---|---|
@@ -70,6 +169,23 @@ vLLM 0.35 还涉及模型增删、Attention 与 MoE 内核、量化、权重传�
 
 [HLA 第 166 行](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hla_connector.py#L166) 通过 `spec.mamba_cache_mode == "align"` 判断状态组。[公共 Patch 第 125 行](../../lc-codebase/unified-cache-management/ucm/integration/vllm/patch/common/kv_cache_get_free_block.py#L125) 也读取旧字段，需要确认新版本是否加载该补丁。
 
+**为什么这会影响命中后的输出？** 看一下原有判断的最后一行。
+
+```python
+return isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align"
+```
+
+Python 会先计算左侧条件。纯 Attention 测试不会访问右侧字段，所以普通模型跑通也不能覆盖这个问题。换成真正的 `MambaSpec` 后，左侧为真，才会读取已经删除的字段。
+
+假设某个前缀在 Attention 组中有足够的 KV，但状态组只保留了较早的有效 checkpoint。恢复时必须确认该状态对应哪一个 Token 位置。如果直接沿用较长的 Attention 命中长度，却从更早的状态继续计算，中间的 Token 就可能没有参与状态更新。这个场景用于说明测试目标，并非已复现的错误。
+
+```text
+请求 Token       1 ────────── 64 ────────── 96
+Attention KV     [          已缓存到 96       ]
+状态 checkpoint              ↑ 仅确认位置 64 有可恢复状态
+验收重点                      └─ 确认 65 至 96 的状态如何补齐
+```
+
 迁移时参照 [MambaManager](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/core/single_type_kv_cache_manager.py)，结合管理器、前缀缓存开关和实际 checkpoint 规则判断。保留 PLE、compressed、raw_key 等特殊角色的处理。不要给缺失字段统一补上 `"align"`，否则可能误用状态哈希或错误处理空块。测试时重点核对状态保存点、恢复位置和实际命中长度。
 
 ### 3.4 区分原始组、可传输组与可做前缀缓存的组
@@ -77,6 +193,35 @@ vLLM 0.35 还涉及模型增删、Attention 与 MoE 内核、量化、权重传�
 新版提供 `transfer_group_ids`、`transfer_groups`、`prefix_cacheable_group_ids`、`prefix_cacheable_groups`、`transfer_group_index_by_layer` 和 `select_transfer_block_ids()`。
 
 假设原始组为 0、1、2，组 1 是无需外部传输的临时缓存。若回调已过滤，传入的两组 Block ID 对应原始组 0、2。直接用 `enumerate()` 得到的 0、1 索引全部组，会把原始组 2 的数据写到组 1。此例说明潜在风险，尚未在真实请求中复现。
+
+把上面的例子换成具体 Block ID，就能看出哪一步丢失了组号。
+
+| 原始 Group ID | Block ID 列表 | 参与外部传输 | 在传输结果中的下标 |
+|---:|---|---|---:|
+| 0 | `[10, 11]` | 是 | 0 |
+| 1 | `[20]` | 否 | — |
+| 2 | `[30, 31]` | 是 | 1 |
+
+```python
+# 示例前提：cfg.transfer_group_ids == (0, 2)
+all_blocks = ([10, 11], [20], [30, 31])
+selected = cfg.select_transfer_block_ids(all_blocks)
+# selected == ([10, 11], [30, 31])
+
+# 错误示例：下标 1 被当成原始组 1
+for gid, ids in enumerate(selected):
+    group = cfg.kv_cache_groups[gid]
+
+# 正确示例：保留原始组号，第二轮拿到的是组 2
+for gid, ids in zip(cfg.transfer_group_ids, selected, strict=True):
+    group = cfg.kv_cache_groups[gid]
+```
+
+[上游实现第 886 至 937 行](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/kv_cache_interface.py#L886-L937) 还说明了三个容易混淆的细节。
+
+1. `transfer_group_ids` 按 `enable_kv_transfer` 从全部组筛选。再按 `prefix_cacheable` 筛一次，才得到可按哈希存储的组。外部传输和前缀缓存的范围可能不同。
+2. `transfer_group_index_by_layer` 给出的是传输下标。在上例中，组 2 的层会映射到 1。
+3. `select_transfer_block_ids()` 要求输入长度等于全部组数。把上例的两组结果再次传入会触发 `ValueError`。[NIXL 的调用示例](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py#L292-L302) 还会先处理没有块的空输入。不能据此假定所有 UCM 回调都收到了筛选后的结果。
 
 逐个核对分配、加载、保存、结束回调的入参。全量输入只筛选一次，已筛选输入按传输组顺序映射回原始 ID。保留原始组 ID、传输下标、前缀缓存资格、层名、Block Size 的对应关系。用非连续组 ID 做单测，并验证重载后的输出 Token。
 
@@ -92,7 +237,20 @@ vLLM 0.35 还涉及模型增删、Attention 与 MoE 内核、量化、权重传�
 | `only_restores_canonical_kv` | 新增，默认 False | 检查持久化数据能否完整恢复必要状态 |
 | `requests_sliding_window_replay` | 新增，默认 False | 核对 SWA 恢复是否需要重放 |
 
-### 4.1 Lookahead Hash
+两个新增的能力声明容易被误解。根据 [0.35 基类说明](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/distributed/kv_transfer/kv_connector/v1/base.py#L244-L265)：
+
+- `only_restores_canonical_kv` 要求每次加载的都是相同布局下由 vLLM 原生写入的完整块。后端可能据此假设未写槽位没有外来字节。若 UCM 存在格式转换、局部块恢复等情况，应先证明满足这一保证。
+- `requests_sliding_window_replay` 适用于支持有限窗口重算的模型。命中后通过重算最后一个窗口重建滑窗状态，Connector 可以只保存可做前缀缓存的压缩 KV。是否可用取决于模型和 UCM 实际保存了哪些组。
+
+### 4.1 Lookahead Hash 为什么需要单独回归
+
+```diff
+ def supports_lookahead_block_hashes(...):
+-    return False  # 0.34 基类默认值
++    return True   # 0.35 基类默认值
+```
+
+如果 Connector 直接继承基类默认实现，升级依赖就会改变它对上游声明的能力。测试时可构造一个刚好跨越 Block 边界的请求。假设每块 16 个 Token，已有 15 个确认 Token，下一轮提出候选 A、B、C。若 A 被拒绝且最终提交的是 X，则第一个完整块应与直接生成 X 的基准请求一致。再次请求包含 A 的前缀时，不能误取包含 X 的块。
 
 [request_hasher.py](../../lc-codebase/unified-cache-management/ucm/integration/vllm/request_hasher.py) 有独立的 Hash 生成逻辑。对 MTP、EAGLE 分别比较候选 Token 接受和拒绝后的哈希边界、已提交 Token 数、实际命中长度和多模态额外键。首轮可显式保持旧能力声明，验证正确性和投机接受率后再决定是否开启。
 
@@ -100,25 +258,61 @@ vLLM 0.35 还涉及模型增删、Attention 与 MoE 内核、量化、权重传�
 
 0.34 在 CUDA 和 ROCm 上默认启用可扩展 KV Cache。0.35 增加缓存最终定容后的回调。常见顺序为分配缓存、调用 `register_kv_caches()`、预热与图捕获、最终定容、调用 `on_kv_cache_ready()`、开始服务。Elastic EP 延迟预热场景顺序可能不同。
 
+```text
+register_kv_caches()     UCM 初次拿到各层缓存
+        ↓
+预热、图捕获               上游确定可用于 KV 的容量
+        ↓
+on_kv_cache_ready()      对照最终容量核对注册信息
+        ↓
+正式处理请求               读写最终可用的 Block
+```
+
+例如，若初次注册覆盖 1,000 个 Block，最终可用 1,200 个，即便首地址没有变化，也要确认最后 200 个块是否落在已注册范围内。只检查首地址或只跑短请求，都可能漏掉这个边界。这个数字示例不代表 UCM 已发生越界。
+
 记录初次注册与最终定容时的地址、字节长度、Block 数和逐层范围。若发生变化，再决定是否延迟或更新 Store 和 RDMA 注册。回调必须在有限时间内返回，避免阻塞引擎启动。
 
 ### 4.3 异步传输轮询
 
 [上游 #69701](https://github.com/vllm-project/vllm/pull/69701) 允许模型执行线程在 Step 之间高频查询传输结果。开启前核对 [普通 Connector](../../lc-codebase/unified-cache-management/ucm/integration/vllm/ucm_connector.py#L3251)、[HMA](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hma_connector.py#L3062)、[HLA](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hla_connector.py#L3797) 的完成上报路径。
 
+```text
+时间                  t0        t1        t2        t3
+模型执行              Step N                         下一检查点
+异步 IO               发起 ───── 完成
+只在步骤边界检查                                      发现完成
+允许步骤间轮询                   完成 ──── 发现完成
+```
+
+轮询有机会缩短从 IO 完成到调度器获知完成之间的等待。实际读盘或网络传输耗时不因此缩短。基类说明允许在模型执行线程上频繁调用 `get_transfer_results()` 和 `get_block_ids_with_load_errors()`，发现结果后再构造 Worker Metadata。因此只检查 `get_finished()` 的正常请求路径还不够。
+
 验证空请求集合、重复轮询不重复上报、加载失败只报告一次、Worker Metadata 增量返回和线程非阻塞。测量传输完成至重新调度的等待时间、TTFT 和 CPU 占用，再判断收益。
 
 ## 5. 调度器与多模态缓存
+
+### 5.1 SchedulerOutput 的变化会影响哪些补丁
 
 [SchedulerOutput](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/core/sched/output.py) 将 `scheduled_encoder_input_stats` 替换为 `iteration_details`，移除该结构中的 `num_invalid_spec_tokens`，增加 `has_pending_kv_transfers`、`has_structured_output_spec_decode`、`encoder_cache_events` 和 `encoder_cache_epoch`。部分数据类启用 `slots=True`，应检查动态属性写入和依赖 `__dict__` 的代码。
 
 检查 [补丁选择逻辑](../../lc-codebase/unified-cache-management/ucm/integration/vllm/patch/apply_patch.py)、[耗时监控 Connector](../../lc-codebase/unified-cache-management/ucm/integration/vllm/inference_duration_monitor_connector.py) 和指标补丁。旧版本 Patch 文件中出现旧字段并不代表新版会执行，需核对实际加载路径。
 
+例如，若旧补丁直接执行 `scheduler_output.ucm_custom_data = data`，目标对象没有对应槽位也没有实例字典时，赋值就会失败。这里是排查示例，并未确认当前 UCM 存在这行代码。
+
+### 5.2 Encoder Cache 如何验证
+
 [EC Connector 基类](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/distributed/ec_transfer/ec_connector/base.py) 扩展了 `reset()`、`take_events()`、`on_new_request()`、`bind_encoder_cache_query()`、`requires_encoder_cache_readmission()`。结合 [UCM EC Connector](../../lc-codebase/unified-cache-management/ucm/integration/vllm/ucm_ec_connector.py)、[Worker](../../lc-codebase/unified-cache-management/ucm/integration/vllm/ec/worker.py) 和 [指标](../../lc-codebase/unified-cache-management/ucm/integration/vllm/ec/metrics.py)，验证多图请求、缓存复用与失效、重新入队、异步完成和事件统计。
+
+可用同一张图片发起两次请求，记录首次编码、第二次复用和命中事件。随后清空缓存并重新提交，确认旧事件不会让已失效的图片被当成命中。再用两张图片构造部分命中，检查重新入队是否重复加载了已完成的图片。
 
 ## 6. Ascend 主线预评估
 
+### 6.1 Ascend 已有兼容层，为什么 UCM 还需要改
+
 [Ascend 的 kv_cache_compat.py](https://github.com/vllm-project/vllm-ascend/blob/95a30ef09df6193e3cc301751151a22f527f7b21/vllm_ascend/core/kv_cache_compat.py) 为旧 Spec 提供兼容类型与转换逻辑。UCM 可以参考其设计，通用 Connector 应保持 GPU 环境可以独立加载。Ascend 自有兼容类不会自动修复 UCM 从原生 vLLM 模块导入旧名称的问题。
+
+例如，Ascend 可以在自己的 `vllm_ascend.core.kv_cache_compat` 中定义 `FullAttentionSpec`，而 UCM 的导入语句仍然向 `vllm.v1.kv_cache_interface` 查找同名对象。两个模块的命名空间不同。即便引入同名类，也还要确认原生 vLLM 实际创建的对象能否通过 UCM 的 `isinstance` 判断。
+
+### 6.2 主线提交与验证重点
 
 | 主线改动 | UCM 验证重点 |
 |---|---|
@@ -128,6 +322,22 @@ vLLM 0.35 还涉及模型增删、Attention 与 MoE 内核、量化、权重传�
 | [#25614 QFA INT8 传输窗口](https://github.com/vllm-project/vllm-ascend/pull/25614) | Attention 前加载完成，计算后保存，跨 Stream 同步 |
 | [#21643 Encoder Cache 分层卸载](https://github.com/vllm-project/vllm-ascend/pull/21643)、[#25842 设备与 HDK 条件](https://github.com/vllm-project/vllm-ascend/pull/25842) | 设备差异、延迟初始化和多模态缓存 |
 
+### 6.3 如何排查逐层加载与保存
+
+```text
+start_load_kv()           发起异步加载
+        ↓
+wait_for_layer_load(L)    确认第 L 层依赖的数据已可读
+        ↓
+Attention(L)              读取历史 KV，产生新的 KV
+        ↓
+save_kv_layer(L)          安排保存该层结果
+        ↓
+wait_for_save()           核对保存完成与底层缓存复用的顺序
+```
+
+这是要核对的数据依赖，具体同步点随实现变化。若只在某个并行配置下出现问题，建议按同一请求的原始组号、全局层号、Rank 和 Block ID 对照保存端与加载端。PP 先对齐层号，TP 检查副本归属，PCP/DCP 再检查 Token 分片。这样可以区分数据写错位置和读取时间过早两类问题。
+
 在 NPU 上追踪 `start_load_kv()`、`wait_for_layer_load()`、`save_kv_layer()`、`wait_for_save()` 与 Attention 执行的先后关系。分别检查 Eager 和图模式，核实图捕获时的 IO、Tensor Shape、Stride、每块字节数和共享底层内存。待 [Ascend 正式标签](https://github.com/vllm-project/vllm-ascend/releases) 发布后重新比较，排除已回合到 0.34 的提交。
 
 ## 7. 建议实施顺序
@@ -135,6 +345,18 @@ vLLM 0.35 还涉及模型增删、Attention 与 MoE 内核、量化、权重传�
 1. **恢复启动。** 在 `ucm/integration/vllm/compat/` 集中封装不同版本的 Spec 访问，消除模块顶层对已删除类型的强依赖。先测试常规、Lite、Scheduler 和 Worker 初始化。
 2. **恢复缓存语义。** 分开处理逐层布局、管理器分类、状态组和传输组索引。核对 Lookahead Hash、最终容量和旧补丁启用条件。
 3. **验证设备与性能。** 完成 GPU/NPU 回归，再按实际通过的产品更新 `version.ini`。异步轮询和 EC 扩展单独评测。
+
+```text
+UCMConnector / HMAConnector / HLAConnector
+                    ↓
+        建议新增的统一访问接口
+        ├─ 逐层规格与 Block Size
+        ├─ 分配策略与状态角色
+        └─ 原始组号与传输下标
+                    ↓
+        ├─ 旧结构：group.kv_cache_spec
+        └─ 新结构：group.kv_cache_specs + manager_config
+```
 
 下面的示例只统一逐层规格读取，尚未实现管理器分类，也未做运行测试。
 
