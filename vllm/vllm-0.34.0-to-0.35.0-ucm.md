@@ -14,6 +14,8 @@
 | 6 | Mamba 删除 align 模式字段 | HLA 状态哈希和恢复 | 访问报错或状态组识别错误 |
 | 7 | Ascend 新组结构分开提供块表大小和层布局 | 使用新版结构的压缩 MLA 路径 | 旧入口失效，直接替换可能混淆逻辑 Token 数和物理行数 |
 
+> **代码阅读说明**　“适配前”摘录或简化自 `bcdea130`，“建议适配后”是迁移示例，尚未合入或运行。各节复用前文函数，保留旧版分支。当前本地 UCM 已到 `b6e9cc4a`，本地链接行号可能漂移，第 2 节另列新增元数据模块的迁移位置。
+
 ## 1. 旧类型被删除，普通模型也会在导入 HLA 时失败
 
 ### 版本变化
@@ -61,6 +63,25 @@ from vllm.v1.kv_cache_interface import (
 [Lite 入口](../../lc-codebase/unified-cache-management/ucm/integration/vllm/ucm_connector.py#L4262) 和 [常规入口](../../lc-codebase/unified-cache-management/ucm/integration/vllm/ucm_connector.py#L4299) 都先导入 HLA，再判断应该用哪种 Connector。因此即便最终只用普通 Attention，也可能在模型分派前触发 `ImportError`。单独启动耗时监控分支无法覆盖这两条路径。
 
 ### UCM 如何适配
+
+**适配前**　HLA 在文件顶层导入旧类。即使请求没有用到这些类，Python 在加载模块时仍要解析它们。
+
+```python
+from vllm.v1.kv_cache_interface import FullAttentionSpec, UniformTypeKVCacheSpecs
+```
+
+**建议适配后**　公共代码只导入两版都有的类型。只在已经确认使用旧组结构的路径中导入旧类。
+
+```python
+from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+
+def legacy_is_full(spec):
+    # 仅由第 3 节的旧结构分支调用
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    return isinstance(spec, FullAttentionSpec)
+```
+
+旧包装类的识别由第 2 节的 `layer_specs()` 接管。迁移时要一起替换所有引用旧类的判断，否则导入成功后仍会遇到未定义的名字。
 
 把两个旧类型的导入和相关 `isinstance` 判断放进旧结构专用的兼容函数。公共模块只导入两版都有的类型。新版按第 2 节读取层规格，按第 3 节识别管理器。不要把缺失的 `FullAttentionSpec` 直接替换成 `AttentionSpec`，后者不能区分全注意力和滑窗策略。
 
@@ -120,6 +141,24 @@ nested = getattr(spec, "kv_cache_specs", None)
 把第一行改成复数也不够。此时 `spec` 是字典，不能继续读取 `spec.dtype`、`spec.head_size` 等层属性。只拿第一层还可能让其他层使用错误的布局。
 
 ### UCM 如何适配
+
+**适配前**　调用方直接取组级对象，遇到旧包装类时还要额外拆一层。
+
+```python
+spec = group.kv_cache_spec
+size = spec.block_size
+if isinstance(spec, UniformTypeKVCacheSpecs):
+    spec = spec.kv_cache_specs[layer_name]
+```
+
+**建议适配后**　调用方把“读哪个层”和“读哪组块表”分开。下文给出这两个兼容函数的实现。
+
+```python
+spec = layer_specs(group)[layer_name]
+size = table_block_size(group)
+```
+
+本机更新到 `b6e9cc4a` 后，[kv_cache_metadata.py 的 _group_metadata 和 _views](../../lc-codebase/unified-cache-management/ucm/integration/vllm/kv_cache_metadata.py#L73) 也直接访问了旧属性。组元数据中的资格和重算字段要按第 4、5 节从组读取，视图构造按层名读取 Spec。[第 503 行](../../lc-codebase/unified-cache-management/ucm/integration/vllm/kv_cache_metadata.py#L503) 读取块表大小的地方也应使用同一兼容函数。
 
 HLA 和 HMA 共用以下两个访问函数。示例保留了旧版合并规格和包装规格两种情况。
 
@@ -195,6 +234,37 @@ has_mamba_align |= is_mamba_align_kv_cache_spec(spec)
 
 ### UCM 如何适配
 
+**适配前**　把每层 Spec 传给 `isinstance`，没有保留层所属的组。
+
+```python
+has_full_attention |= isinstance(spec, FullAttentionSpec)
+```
+
+**建议适配后**　遍历时同时保留组和层。以下示例只自动承认已知的普通全注意力和滑窗策略，对其他策略要求调用方显式处理。
+
+```python
+def is_full_layer(group, spec):
+    if not hasattr(group, "manager_config"):
+        return legacy_is_full(spec)
+
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager, SlidingWindowManager, MambaManager,
+        CircularBufferManager,
+    )
+    cls = group.manager_cls
+    if cls is FullAttentionManager:
+        return True
+    if issubclass(cls, (SlidingWindowManager, MambaManager, CircularBufferManager)):
+        return False
+    raise NotImplementedError(f"需要核对特殊管理器 {cls.__name__}")
+
+for group in kv_cache_config.kv_cache_groups:
+    for name, spec in layer_specs(group).items():
+        has_full_attention |= is_full_layer(group, spec)
+```
+
+这里用精确匹配演示保守的分派逻辑。实际接入时还要为已支持的特殊管理器补充分支。例如 `HiSparseSourceManager` 继承了 `FullAttentionManager`，它是否能走普通 HLA 路径还取决于该层的存储布局。
+
 把全注意力判定从 `is_full_attention(spec)` 改为接收组和层名。旧版保留原有类型判断。新版从 `group.manager_config.manager_cls` 识别 [FullAttentionManager](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/core/single_type_kv_cache_manager.py#L879) 与 [SlidingWindowManager](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/core/single_type_kv_cache_manager.py#L1072)，再结合具体层角色筛选。对于特殊管理器子类，应明确检查是否符合 UCM 支持的布局，不能无条件接纳全部子类。Scheduler 和 Worker 共享同一判定函数。
 
 **验收**　构造“全注意力 + Mamba”和“只有滑窗 + Mamba”两种组合，验证后者不会因使用相同的 Attention 物理规格而满足全注意力条件。同时核对 Worker 选择的层与 Scheduler 一致。
@@ -229,15 +299,62 @@ has_mamba_align |= is_mamba_align_kv_cache_spec(spec)
                       └─ manager_cls.prefix_cacheable(manager_config)
 ```
 
-假设一个请求有三组数据，下表给出一次具体的筛选过程。
+#### 第一问：这组 KV 是否需要跟随请求传到外部？
 
-| 原始组号 | 允许外部传输 | 管理器允许前缀缓存 | 进入外部前缀缓存？ |
-|---|---|---|---|
-| 0 | 是 | 是 | 是 |
-| 1 | 是 | 否，状态可以重建 | 否 |
-| 2 | 否 | 是 | 否 |
+`group.enable_kv_transfer` 是**组的布局配置**。它回答的是，Connector 要把某个请求的 KV 交给外部系统或另一台 Worker 时，这一组是否属于要交接的状态。例如 Prefill 端算完一段输入，把状态交给 Decode 端继续同一请求。这个过程无需等待另一个请求出现相同前缀。
 
-两版都先筛出可传输组 `(0, 1)`，再筛出可做外部前缀缓存的组 `(0,)`。变化只发生在第二步读取资格的地方。若 UCM 在新版仍查每层 Spec 并把缺失字段当作 True，组 1 就会被错误放行。
+- **何时允许？** [KVCacheGroup 默认值为 True](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/kv_cache_interface.py#L695-L702)。例如 HiSparse 的源组保存可用于恢复的数据，建组时明确设为 True。
+- **何时不允许？** 若某组只是设备侧临时副本，接收端能从源组重建它，就可以在布局构造时排除它。[HiSparse 的 hot 和 resident 组](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/hisparse/layout.py#L288-L329) 明确设为 False，避免重复搬运。同一段代码把 source 组设为 True。
+
+这个标记只说明该组有资格进入传输集合。它不负责开启整个引擎的 KV Transfer，也不表示本次请求一定产生网络或存储 IO。
+
+#### 第二问：这组状态能否按 Token 前缀保存，供之后的请求复用？
+
+`group.prefix_cacheable` 是**管理器根据组策略算出的资格**。例如请求 A 和 B 的前 512 个 Token 相同，A 结束后，B 能否利用按该前缀哈希索引的历史状态？这与把 A 自己交给另一个 Worker 继续执行是两件事。
+
+| 管理策略 | 本组资格 | 原因 |
+|---|---|---|
+| 普通全注意力 | True | 使用[管理器基类的默认实现](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/core/single_type_kv_cache_manager.py#L84-L90)，历史 KV 可作为复用候选 |
+| 普通滑窗，两个 replay 标记都为 False | True | 需要保存可复用的窗口状态 |
+| 滑窗，`bounded_replay` 或 `rebuilt_by_replay` 为 True | False | [窗口管理器](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/core/single_type_kv_cache_manager.py#L1072-L1105) 允许命中后由自己或其他组的重算恢复 |
+| 环形缓冲 | False | [CircularBufferManager](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/core/single_type_kv_cache_manager.py#L1558-L1576) 明确返回 False，当前滚动状态不作为历史前缀条目 |
+| HiSparse 设备侧辅助组 | False | [辅助管理器](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/core/single_type_kv_cache_manager.py#L3083-L3094) 明确排除这些副本 |
+
+即使该属性是 True，实际能否复用还取决于引擎配置、UCM 的布局支持、缓存是否已经写入及查询是否命中。它也不能替代第 6 节的 Mamba 前缀策略检查。
+
+#### 两个条件如何组合？
+
+[KVCacheConfig 的两次筛选](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/kv_cache_interface.py#L886-L903) 可以写成下面的等价代码。
+
+```python
+transfer_ids = tuple(
+    gid for gid, g in enumerate(cfg.kv_cache_groups)
+    if g.enable_kv_transfer
+)
+prefix_ids = tuple(
+    gid for gid in transfer_ids
+    if cfg.kv_cache_groups[gid].prefix_cacheable
+)
+```
+
+| 允许外部传输 | 管理器允许前缀缓存 | 进入 transfer_group_ids | 进入 prefix_cacheable_group_ids | 示例 |
+|---|---|---|---|---|
+| 是 | 是 | 是 | 是 | 普通全注意力组 |
+| 是 | 否 | 是 | 否 | 可传输但命中后重算的滑窗组 |
+| 否 | 是 | 否 | 否 | 假设布局显式关闭传输、管理器仍返回 True。这里只说明逻辑组合 |
+| 否 | 否 | 否 | 否 | HiSparse hot、resident 辅助组 |
+
+**用同一组数字走一遍。** 假设组 0 是普通全注意力，组 1 允许传输但需要重算，组 2 是不参与传输的设备副本。此例只演示筛选，不代表某个模型的固定组合。
+
+```text
+所有原始组号                         (0, 1, 2)
+    ↓ 按 enable_kv_transfer 筛选        去掉组 2
+可传输组 transfer_group_ids            (0, 1)
+    ↓ 按 group.prefix_cacheable 筛选    去掉组 1
+可外部复用的组 prefix_cacheable_group_ids (0,)
+```
+
+因此 UCM 做前缀哈希查询时只考虑组 0，而计算命中后需要重算多少 Token 时，仍要读取组 1 的重算要求。若一开始就丢掉组 1 的所有元数据，第 5 节的重算边界就可能算错。
 
 ### 对 UCM 的影响
 
@@ -246,6 +363,35 @@ has_mamba_align |= is_mamba_align_kv_cache_spec(spec)
 另一个依赖是 [HMA 对 CircularBufferSpec 类名的判断](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hma_connector.py#L744)。0.35 已移除这个旧类型。只修复资格判断、继续按旧类名识别环形组，可能让受支持的临时组被拒绝。
 
 ### UCM 如何适配
+
+**适配前**　[HMA 的临时组判定](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hma_connector.py#L1266) 从单个 Spec 取资格。以下是原条件的等价展开。
+
+```python
+can_transfer = getattr(group, "enable_kv_transfer", True)
+can_cache = getattr(group.kv_cache_spec, "prefix_cacheable", True)
+is_transient = not can_transfer or not can_cache
+```
+
+**建议适配后**　优先复用 vLLM 两个版本都提供的组号集合，避免 UCM 重新实现窗口策略。
+
+```python
+def prefix_group_ids(cfg):
+    # vLLM 0.34 和 0.35 均已完成两次筛选
+    if hasattr(cfg, "prefix_cacheable_group_ids"):
+        return set(cfg.prefix_cacheable_group_ids)
+    # 仅用于缺少该接口的旧版布局
+    return {
+        gid for gid, group in enumerate(cfg.kv_cache_groups)
+        if getattr(group, "enable_kv_transfer", True)
+        and getattr(group.kv_cache_spec, "prefix_cacheable", True)
+    }
+
+eligible = prefix_group_ids(kv_cache_config)
+all_ids = set(range(len(kv_cache_config.kv_cache_groups)))
+self.transient_group_ids = all_ids - eligible  # HMA 前缀存储路径
+```
+
+这里的 `transient_group_ids` 表示 HMA 前缀存储路径要跳过的组。若另一条路径需要传递某次请求的完整外部状态，应单独使用 `transfer_group_ids`。HLA 还须按其已有角色规则进一步过滤 `eligible`。
 
 1. 新版按原始组号读取 `set(cfg.prefix_cacheable_group_ids)`。对 HMA，使用全部原始组号减去该集合来识别不参与前缀缓存的组。旧版保留原先的判断分支。
 2. 把 HLA 的资格函数改为接收组上下文。先检查上游资格，再排除 UCM 特有的请求局部状态，例如 KpoolTail。不要因为上游返回 True 就删除这些额外约束。
@@ -307,6 +453,40 @@ replay = group.prefix_replay_tokens  # 这一组要求重算的长度
 
 ### UCM 如何适配
 
+**适配前**　下面两个旧属性都带默认值，缺少字段时会把窗口误读为 None、重算长度误读为 0。
+
+```python
+window_size = getattr(spec, "sliding_window", None)
+replay = getattr(group.kv_cache_spec, "prefix_replay_tokens", 0)
+```
+
+**建议适配后**　先计算所有组提出的重算要求，再对需要保存的 FAWA 组计算尾部。示例中 `old_spec` 是旧版已展开的层规格。
+
+```python
+def replay_tokens(group):
+    if hasattr(group, "manager_config"):
+        return group.prefix_replay_tokens
+    return getattr(group.kv_cache_spec, "prefix_replay_tokens", 0)
+
+def fawa_window(group, old_spec=None):
+    if not hasattr(group, "manager_config"):
+        return getattr(old_spec, "sliding_window", None)
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager, SlidingWindowManager,
+    )
+    cls = group.manager_cls
+    if issubclass(cls, SlidingWindowManager):
+        return group.manager_config.params.sliding_window
+    if cls is FullAttentionManager:
+        return None
+    raise NotImplementedError(f"未识别的 FAWA 分配策略 {cls.__name__}")
+
+groups = kv_cache_config.kv_cache_groups
+self.prefix_replay_tokens = max((replay_tokens(g) for g in groups), default=0)
+```
+
+沿用 UCM 现有的尾部计算和命中清零逻辑。只替换它们的数据来源，不在这里再次从命中长度中扣除窗口。
+
 在 [布局校验](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hma_connector.py#L742)、[组元数据初始化](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hma_connector.py#L1376) 和 [Worker 侧分类](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hma_connector.py#L3197) 共用同一窗口判断。新版按管理器类型取窗口长度，并从所有组的 `group.prefix_replay_tokens` 计算最大值。注意不要先过滤掉临时组，提出重算要求的组可能恰好不参与前缀缓存。
 
 **验收**　按上游窗口管理器的计算规则，窗口设为 128 时至少覆盖以下三种情况。
@@ -363,6 +543,36 @@ return isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align"
 纯 Attention 模型因短路求值不会触发右侧访问。真正遇到 Mamba 层时会报错。这个函数还用于 [状态组角色判定](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hla_connector.py#L377)、[状态哈希路径选择](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hla_connector.py#L1427) 和 [HLA 布局分派](../../lc-codebase/unified-cache-management/ucm/integration/vllm/hla_connector.py#L2128)。若统一补上默认值 `"align"`，则可能把没有可复用状态的层也当成可恢复的状态组。
 
 ### UCM 如何适配
+
+**适配前**　只传入层规格，判断结果同时承担了类型识别和模式识别。
+
+```python
+is_align = isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align"
+```
+
+**建议适配后**　把“该组采用哪种策略”和“当前请求是否有可恢复状态”分开。下面的函数只回答前一个问题。
+
+```python
+def uses_mamba_prefix_policy(group, spec):
+    if not isinstance(spec, MambaSpec):
+        return False
+    if not hasattr(group, "manager_config"):
+        return spec.mamba_cache_mode == "align"
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    return (
+        issubclass(group.manager_cls, MambaManager)
+        and group.manager_config.params.enable_prefix_caching
+    )
+
+# 仅用于筛选普通状态组，PLE 仍由原有独立分支处理
+ordinary_state_group = (
+    uses_mamba_prefix_policy(group, spec)
+    and gid in eligible
+    and role not in ("ple", *_BLNHC_UNHASHED_ROLES)
+)
+```
+
+`eligible` 使用第 4 节的结果。上述条件为 True 只表示可以继续查找检查点；命中时仍需核对状态对应的 Token 位置。
 
 把 `is_mamba_align_kv_cache_spec(spec)` 改为接收组、层规格及角色的判断函数。旧版继续读取模式字符串。新版按顺序处理：
 
@@ -423,7 +633,33 @@ layout = group.kv_cache_specs["L0"]
 
 ### UCM 如何适配
 
+**适配前**　旧包装对象携带整组信息，现有函数可以递归检查每层。
+
+```python
+geometry = self.ascend_block_geometry(group.kv_cache_spec)
+```
+
+**建议适配后**　新版组按层调用原来的换算函数，保留组内一致性校验。
+
+```python
+def ascend_group_geometry(self, group):
+    if not hasattr(group, "kv_cache_specs"):
+        return self.ascend_block_geometry(group.kv_cache_spec)
+    by_layer = {
+        name: self.ascend_block_geometry(spec)
+        for name, spec in group.kv_cache_specs.items()
+    }
+    if len(set(by_layer.values())) != 1:
+        raise ValueError(f"空组或组内块布局不一致: {by_layer}")
+    return next(iter(by_layer.values()))
+
+geometry = self.ascend_group_geometry(group)
+logical_tokens = geometry.logical
+physical_rows = geometry.physical
+```
+
+新函数接收整组，原函数继续负责单层换算。不要直接把 `group.block_size` 这个整数传给需要 Spec 的函数。
+
 保留现有 `ascend_block_geometry` 的层级计算。新版从第 2 节的 `layer_specs(group)` 取得全部层规格，逐层解析 `tokens_per_state`、`num_states` 等数据，检查组内结果一致后再复用。按逻辑跨度计算 Token 边界，按物理行数和实际 stride 核对传输范围。旧版保留现有兼容分支。
 
 **验收**　在 Ascend 上分别覆盖未压缩与压缩组。记录每组逻辑 Token 数、物理行数、张量 stride 和单块实际传输字节数，校验相邻块不会互相覆盖。构造同组几何参数不一致的输入，确认初始化明确拒绝该布局。
-
